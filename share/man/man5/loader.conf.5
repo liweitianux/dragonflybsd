@@ -259,7 +259,9 @@ Name of the microcode image, searched for along
 .Va module_path .
 For example, set this to
 .Dq amd-ucode.bin
-for an AMD processor.
+for an AMD processor or
+.Dq intel-ucode.bin
+for an Intel processor.
 The images are installed in
 .Pa /boot/firmware
 by the
@@ -272,7 +274,7 @@ The loader automatically uses the
 type for this image.
 .Pp
 .Em Note :
-Only AMD processes are supported now.
+Both AMD and Intel processors are supported now.
 .It Va kernel
 .Pq Dq kernel .
 .It Va loader_plain

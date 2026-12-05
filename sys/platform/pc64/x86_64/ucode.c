@@ -34,8 +34,6 @@
  * anything a microcode update adds or removes is missed.
  *
  * See thye loader.conf(5) man page for how to preload the CPU microcode.
- *
- * TODO: Support Intel CPUs.
  */
 
 #include <sys/param.h>
@@ -84,6 +82,44 @@ struct amd_patch_header {
 	uint8_t		bios_api_rev;
 	uint8_t		reserved1[3];
 	uint32_t	match_reg[8];
+} __packed;
+
+/*
+ * Intel container format.  A file is one or more patches back to back; each
+ * is a 48-byte header followed by the update data, optionally followed by an
+ * extended signature table listing additional CPU signatures supported by
+ * the same update data.
+ *
+ * The format and the update procedure are specified in the Intel 64 and
+ * IA-32 Architectures Software Developer's Manual, Volume 3, Section 9.11
+ * "Microcode Update".
+ */
+#define	INTEL_HEADER_VERSION		1
+#define	INTEL_DEFAULT_DATA_SIZE		2000	/* legacy patches lack sizes */
+
+struct intel_ucode_header {
+	uint32_t	header_version;
+	uint32_t	update_revision;
+	uint32_t	date;
+	uint32_t	processor_signature;
+	uint32_t	checksum;	/* header + update data sum to 0 */
+	uint32_t	loader_revision;
+	uint32_t	processor_flags;	/* supported platform IDs */
+	uint32_t	data_size;
+	uint32_t	total_size;
+	uint32_t	reserved[3];
+} __packed;
+
+struct intel_ucode_ext_table {
+	uint32_t	count;
+	uint32_t	checksum;	/* table incl. entries sums to 0 */
+	uint32_t	reserved[3];
+} __packed;
+
+struct intel_ucode_ext_sig {
+	uint32_t	signature;
+	uint32_t	processor_flags;
+	uint32_t	checksum;
 } __packed;
 
 /*
@@ -238,6 +274,9 @@ ucode_amd_apply(void)
 
 	KKASSERT(ucode_vendor_id == CPU_VENDOR_AMD);
 
+	if (ucode_stage_len == 0)
+		return;
+
 	before = rdmsr(MSR_AMD_PATCH_LEVEL);
 	if (before >= ucode_stage_rev)
 		return;
@@ -256,17 +295,228 @@ ucode_amd_apply(void)
 }
 
 /*
+ * Update data selected for this CPU; applied in place, where the loader has
+ * page-aligned it and each patch sits at a multiple of 16 bytes in the file.
+ */
+static const void *ucode_intel_ptr;
+static uint32_t ucode_intel_rev;
+
+static uint32_t
+ucode_sum32(const void *buf, size_t len)
+{
+	const uint32_t *p = buf;
+	uint32_t sum = 0;
+	size_t i;
+
+	for (i = 0; i < len / sizeof(uint32_t); i++)
+		sum += p[i];
+	return (sum);
+}
+
+/*
+ * Check one patch: the header is sane, the patch fits in the file, and the
+ * header plus the update data sum to zero.  Returns 0 on success.
+ */
+static int
+ucode_intel_verify(const uint8_t *p, size_t resid)
+{
+	const struct intel_ucode_header *hdr = (const void *)p;
+	uint32_t data_size, total_size;
+
+	if (resid < sizeof(*hdr))
+		return (-1);
+	if (hdr->header_version != INTEL_HEADER_VERSION)
+		return (-1);
+	data_size = hdr->data_size;
+	total_size = hdr->total_size;
+	if (data_size == 0)
+		data_size = INTEL_DEFAULT_DATA_SIZE;
+	if (total_size == 0)
+		total_size = INTEL_DEFAULT_DATA_SIZE + sizeof(*hdr);
+	if (total_size % 16 != 0 || resid < total_size ||
+	    (size_t)total_size < data_size + sizeof(*hdr))
+		return (-1);
+
+	if (ucode_sum32(hdr, data_size + sizeof(*hdr)) != 0)
+		return (-1);
+	return (0);
+}
+
+/*
+ * Walk one patch looking for an update matching this CPU, either by the
+ * signature in the patch header or by an entry in the extended signature
+ * table.  Returns the end of the patch so the caller can move on to the next
+ * one, or NULL if the data stops making sense.
+ */
+static const uint8_t *
+ucode_intel_scan(const uint8_t *p, const uint8_t *end, uint32_t sig,
+		 const uint32_t flags, const struct intel_ucode_header **bestp)
+{
+	const struct intel_ucode_ext_table *et;
+	const struct intel_ucode_ext_sig *es;
+	const struct intel_ucode_header *hdr;
+	uint32_t data_size, et_size, i;
+
+	if (ucode_intel_verify(p, end - p) != 0)
+		return (NULL);
+	hdr = (const struct intel_ucode_header *)p;
+	data_size = hdr->data_size;
+	if (data_size == 0)
+		data_size = INTEL_DEFAULT_DATA_SIZE;
+	p += hdr->total_size != 0 ? hdr->total_size :
+	    INTEL_DEFAULT_DATA_SIZE + sizeof(*hdr);
+
+	if (hdr->processor_signature == sig &&
+	    (hdr->processor_flags & flags) != 0 &&
+	    (*bestp == NULL || hdr->update_revision > (*bestp)->update_revision))
+		*bestp = hdr;
+
+	if (hdr->total_size > data_size + sizeof(*hdr)) {
+		et = (const void *)((const uint8_t *)(hdr + 1) + data_size);
+		et_size = hdr->total_size - (data_size + sizeof(*hdr));
+		if (et_size < sizeof(*et) ||
+		    et_size < sizeof(*et) + et->count * sizeof(*es) ||
+		    ucode_sum32(et, sizeof(*et) + et->count * sizeof(*es)) != 0)
+			return (NULL);
+
+		for (i = 0; i < et->count; i++) {
+			es = (const struct intel_ucode_ext_sig *)((const uint8_t *)(et + 1) + i * sizeof(*es));
+			if (es->signature == sig &&
+			    (es->processor_flags & flags) != 0 &&
+			    (*bestp == NULL ||
+			     hdr->update_revision > (*bestp)->update_revision))
+				*bestp = hdr;
+		}
+	}
+
+	return (p);
+}
+
+/*
+ * Find the image the loader preloaded, pick the patch for this CPU and
+ * record its update data for ucode_apply().  The patch is applied in place,
+ * so the loader must have page-aligned the file, and the patch itself must
+ * start at a multiple of 16 bytes within the file, as verified above.
+ */
+static void
+ucode_intel_stage(void)
+{
+	const struct intel_ucode_header *best = NULL;
+	const uint8_t *p, *end;
+	uint64_t platform;
+	uint32_t sig, flags, regs[4];
+	size_t len;
+	caddr_t mod, info;
+
+	KKASSERT(ucode_vendor_id == CPU_VENDOR_INTEL);
+
+	mod = preload_search_by_type("cpu_microcode");
+	if (mod == NULL)
+		return;
+	info = preload_search_info(mod, MODINFO_ADDR);
+	if (info == NULL)
+		return;
+	p = *(const uint8_t **)info;
+	info = preload_search_info(mod, MODINFO_SIZE);
+	if (info == NULL)
+		return;
+	len = *(const size_t *)info;
+	if (p == NULL || len == 0)
+		return;
+	end = p + len;
+
+	do_cpuid(1, regs);
+	sig = regs[0];
+
+	/*
+	 * MSR_IA32_PLATFORM_ID bits 52:50 give the platform ID bit this CPU
+	 * supports; a patch must list that bit in its processor flags.
+	 * Under hypervisors the MSR may not exist, so fall back to matching
+	 * the signature alone.
+	 */
+	if (rdmsr_safe(MSR_IA32_PLATFORM_ID, &platform) != 0)
+		flags = 0xffffffff;	/* match the signature alone */
+	else
+		flags = 1U << ((platform >> 50) & 7);
+
+	while (p != NULL && p < end)
+		p = ucode_intel_scan(p, end, sig, flags, &best);
+
+	if (p == NULL) {
+		kprintf("ucode: Intel microcode verification failed\n");
+		return;
+	}
+	if (best == NULL) {
+		kprintf("ucode: no Intel microcode for CPU signature %#x\n", sig);
+		return;
+	}
+	ucode_intel_ptr = best + 1;	/* the CPU is given the update data */
+	ucode_intel_rev = best->update_revision;
+	if ((uintptr_t)ucode_intel_ptr & 15) {
+		kprintf("ucode: Intel patch %#x is not 16-byte aligned; "
+			"update the boot loader\n", ucode_intel_rev);
+		ucode_intel_ptr = NULL;
+	}
+}
+
+static void
+ucode_intel_apply(void)
+{
+	uint64_t before, after;
+	uint32_t regs[4];
+
+	KKASSERT(ucode_vendor_id == CPU_VENDOR_INTEL);
+
+	if (ucode_intel_ptr == NULL)
+		return;
+
+	/* The current revision is in the high dword. */
+	if (rdmsr_safe(MSR_BIOS_SIGN, &before) != 0)
+		return;
+	before >>= 32;
+	if (before >= ucode_intel_rev)
+		return;
+
+	/*
+	 * Flush caches first to work around seemingly undocumented errata
+	 * applying to some Broadwell CPUs, then apply the update.
+	 */
+	wbinvd();
+	if (wrmsr_safe(MSR_BIOS_UPDT_TRIG, (uintptr_t)ucode_intel_ptr) != 0)
+		return;
+
+	/*
+	 * Clear the revision and serialize the instruction flow, so that
+	 * the updated revision can be read back.
+	 */
+	wrmsr_safe(MSR_BIOS_SIGN, 0);
+	do_cpuid(1, regs);
+	do_cpuid(1, regs);
+	if (rdmsr_safe(MSR_BIOS_SIGN, &after) != 0)
+		return;
+	after >>= 32;
+
+	if (after != before) {
+		kprintf("ucode: cpu%d microcode %#jx -> %#jx\n",
+			mycpuid, (uintmax_t)before, (uintmax_t)after);
+	} else {
+		kprintf("ucode: cpu%d microcode %#jx unchanged, wanted %#x\n",
+			mycpuid, (uintmax_t)before, ucode_intel_rev);
+	}
+}
+
+/*
  * Hand the staged patch to this CPU.
  */
 void
 ucode_apply(void)
 {
-	if (ucode_stage_len == 0)
-		return;
-
 	switch (ucode_vendor_id) {
 	case CPU_VENDOR_AMD:
 		ucode_amd_apply();
+		break;
+	case CPU_VENDOR_INTEL:
+		ucode_intel_apply();
 		break;
 	default:
 		break;
@@ -285,6 +535,9 @@ ucode_load_bsp(void)
 	switch (ucode_vendor_id) {
 	case CPU_VENDOR_AMD:
 		ucode_amd_stage();
+		break;
+	case CPU_VENDOR_INTEL:
+		ucode_intel_stage();
 		break;
 	default:
 		break;
