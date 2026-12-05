@@ -123,13 +123,19 @@ struct intel_ucode_ext_sig {
 } __packed;
 
 /*
- * The patch has to be 16-byte aligned when its address is handed to the CPU,
- * and there is no allocator this early, so use a static buffer here.
+ * Update data selected for this CPU, applied in place, where the loader has
+ * preloaded it.  The preloaded image stays resident for the APs, so no copy
+ * is made.
+ *
+ * For Intel, the update data handed to the CPU is 16-byte aligned: the loader
+ * page-aligns the file and each patch starts at a multiple of 16 bytes.
+ * AMD patches occur at arbitrary 16-byte offsets within the file, and AMD
+ * documents no alignment requirement for them.
  */
-#define	UCODE_STAGE_SIZE	PAGE_SIZE
-static uint8_t ucode_stage[UCODE_STAGE_SIZE] __aligned(16);
-static size_t ucode_stage_len;
-static uint32_t ucode_stage_rev;
+static const void *ucode_amd_ptr;
+static uint32_t ucode_amd_rev;
+static const void *ucode_intel_ptr;
+static uint32_t ucode_intel_rev;
 static u_int ucode_vendor_id;
 
 /*
@@ -157,7 +163,7 @@ ucode_identify_vendor(void)
  */
 static const uint8_t *
 ucode_amd_scan(const uint8_t *p, const uint8_t *end, uint32_t sig,
-	       const struct amd_patch_header **bestp, size_t *bestlen)
+	       const struct amd_patch_header **bestp)
 {
 	const struct amd_section_header *sh;
 	const struct amd_patch_header *ph;
@@ -206,7 +212,6 @@ ucode_amd_scan(const uint8_t *p, const uint8_t *end, uint32_t sig,
 		if (found && ph->processor_rev_id == want &&
 		    (*bestp == NULL || ph->patch_id > (*bestp)->patch_id)) {
 			*bestp = ph;
-			*bestlen = sh->size;
 		}
 		p += sh->size;
 	}
@@ -215,15 +220,14 @@ ucode_amd_scan(const uint8_t *p, const uint8_t *end, uint32_t sig,
 }
 
 /*
- * Find the image the loader preloaded, pick the patch for this CPU and stage
- * it.
+ * Find the image the loader preloaded, pick the patch for this CPU and
+ * record its update data for ucode_apply().
  */
 static void
 ucode_amd_stage(void)
 {
 	const struct amd_patch_header *best = NULL;
 	const uint8_t *p, *end;
-	size_t bestlen = 0;
 	caddr_t mod, info;
 	uint32_t sig, regs[4];
 	size_t len;
@@ -249,21 +253,14 @@ ucode_amd_stage(void)
 	sig = regs[0];
 
 	while (p != NULL && p < end)
-		p = ucode_amd_scan(p, end, sig, &best, &bestlen);
+		p = ucode_amd_scan(p, end, sig, &best);
 
 	if (best == NULL) {
 		kprintf("ucode: no AMD microcode for CPU signature %#x\n", sig);
 		return;
 	}
-	if (bestlen > sizeof(ucode_stage)) {
-		kprintf("ucode: AMD patch %#x is %zu bytes, larger than the "
-			"staging buffer\n", best->patch_id, bestlen);
-		return;
-	}
-
-	memcpy(ucode_stage, best, bestlen);
-	ucode_stage_len = bestlen;
-	ucode_stage_rev = best->patch_id;
+	ucode_amd_ptr = best;
+	ucode_amd_rev = best->patch_id;
 }
 
 static void
@@ -274,14 +271,14 @@ ucode_amd_apply(void)
 
 	KKASSERT(ucode_vendor_id == CPU_VENDOR_AMD);
 
-	if (ucode_stage_len == 0)
+	if (ucode_amd_ptr == NULL)
 		return;
 
 	before = rdmsr(MSR_AMD_PATCH_LEVEL);
-	if (before >= ucode_stage_rev)
+	if (before >= ucode_amd_rev)
 		return;
 
-	wrmsr(MSR_AMD_PATCH_LOADER, (uintptr_t)ucode_stage);
+	wrmsr(MSR_AMD_PATCH_LOADER, (uintptr_t)ucode_amd_ptr);
 	do_cpuid(0, regs);		/* serialize */
 	after = rdmsr(MSR_AMD_PATCH_LEVEL);
 
@@ -290,16 +287,9 @@ ucode_amd_apply(void)
 			mycpuid, (uintmax_t)before, (uintmax_t)after);
 	} else {
 		kprintf("ucode: cpu%d microcode %#jx unchanged, wanted %#x\n",
-			mycpuid, (uintmax_t)before, ucode_stage_rev);
+			mycpuid, (uintmax_t)before, ucode_amd_rev);
 	}
 }
-
-/*
- * Update data selected for this CPU; applied in place, where the loader has
- * page-aligned it and each patch sits at a multiple of 16 bytes in the file.
- */
-static const void *ucode_intel_ptr;
-static uint32_t ucode_intel_rev;
 
 static uint32_t
 ucode_sum32(const void *buf, size_t len)
