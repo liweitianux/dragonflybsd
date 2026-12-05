@@ -413,6 +413,13 @@ file_loadraw(char *type, char *name)
 	return(CMD_ERROR);
     }
 
+    /*
+     * Align the load address, so that every raw file starts on a page
+     * boundary.  The kernel relies on this for e.g. preloaded CPU
+     * microcode, which must be handed to the CPU at 16-byte aligned
+     * addresses.
+     */
+    loadaddr = roundup2(loadaddr, PAGE_SIZE);
     laddr = loadaddr;
     for (;;) {
 	/* read in 4k chunks; size is not really important */
