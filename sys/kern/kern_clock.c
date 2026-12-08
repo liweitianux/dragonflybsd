@@ -1379,6 +1379,14 @@ getmicrouptime(struct timeval *tvp)
 		delta = gd->gd_hardclock.time - gd->gd_cpuclock_base;
 	} while (tvp->tv_sec != gd->gd_time_seconds);
 
+	/*
+	 * The periodic hardclock systimer is installed after gd_cpuclock_base
+	 * being set, so delta can be negative.  In that case, fall back to the
+	 * cputimer counter, which always stays at or past gd_cpuclock_base.
+	 */
+	if (__predict_false((ssysclock_t)delta < 0))
+		delta = sys_cputimer->count() - gd->gd_cpuclock_base;
+
 	if (delta >= sys_cputimer->freq) {
 		tvp->tv_sec += delta / sys_cputimer->freq;
 		delta %= sys_cputimer->freq;
@@ -1400,6 +1408,9 @@ getnanouptime(struct timespec *tsp)
 		tsp->tv_sec = gd->gd_time_seconds;
 		delta = gd->gd_hardclock.time - gd->gd_cpuclock_base;
 	} while (tsp->tv_sec != gd->gd_time_seconds);
+
+	if (__predict_false((ssysclock_t)delta < 0))
+		delta = sys_cputimer->count() - gd->gd_cpuclock_base;
 
 	if (delta >= sys_cputimer->freq) {
 		tsp->tv_sec += delta / sys_cputimer->freq;
@@ -1514,6 +1525,9 @@ getnanotime_nbt(struct timespec *nbt, struct timespec *tsp)
 		tsp->tv_sec = gd->gd_time_seconds;
 		delta = gd->gd_hardclock.time - gd->gd_cpuclock_base;
 	} while (tsp->tv_sec != gd->gd_time_seconds);
+
+	if (__predict_false((ssysclock_t)delta < 0))
+		delta = sys_cputimer->count() - gd->gd_cpuclock_base;
 
 	if (delta >= sys_cputimer->freq) {
 		tsp->tv_sec += delta / sys_cputimer->freq;
