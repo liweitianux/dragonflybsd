@@ -55,7 +55,7 @@ FAT file system with a specified file hierarchy.
 The
 .Nm
 boot process proceeds as follows:
-.Bl -enum -offset indent -compact
+.Bl -enum -offset indent
 .It
 .Nm
 firmware runs at power up and searches for an OS loader in the EFI system
@@ -131,7 +131,7 @@ default kernel
 typical non-default kernel (optional)
 .El
 .Sh EXAMPLES
-.Ss Booting from HAMMER2
+.Ss HAMMER2 BOOT PFS Creation
 Assume that
 .Pa /dev/da0s1
 is a GPT partition containing a HAMMER2 file system with a
@@ -144,70 +144,38 @@ Create a separate boot PFS on that file system:
 .Pp
 The name
 .Dq BOOT
-disables data compression by default.
-When creating a new file system, the
-.Fl L Cm BOOT
-option of
-.Xr newfs_hammer2 8
-can create this PFS instead.
+disables compression by default.
+Create a new file system with the boot PFS:
 .Pp
-Add the following line to
-.Pa /etc/fstab :
-.Bd -literal -offset indent
-/dev/da0s1@BOOT  /boot  hammer2  rw  0  0
-.Ed
-.Pp
-If
-.Pa /boot
-already contains boot files, mount the new PFS elsewhere first
-and copy the contents of
-.Pa /boot
-to its root, preserving permissions and symbolic links.
-Mounting the PFS on
-.Pa /boot
-hides the original files.
-.Pp
-Mount the new PFS on
-.Pa /boot
-before installing the boot files, including
-.Pa /boot/loader.efi
-and the kernel.
-Set the kernel's root file system in
-.Pa /boot/loader.conf :
-.Bd -literal -offset indent
-vfs.root.mountfrom="hammer2:da0s1@ROOT"
-.Ed
-.Ss Starting the loader directly
-With the EFI system partition mounted on
-.Pa /mnt
-and a copy of
+.Dl newfs_hammer2 -L BOOT /dev/da0s1
+.Ss Starting the Loader Directly
+Assume the ESP is mounted on
+.Pa /boot/efi .
+Install the
 .Pa loader.efi
-in
-.Pa /mnt/EFI/DragonFly ,
-create a firmware entry that selects the partition containing the boot files.
-Replace the example GUID with the unique partition GUID reported by
-.Dq Cm gpt -r show -g da0 .
+file and create a firmware boot entry:
 .Bd -literal -offset indent
+mkdir -p /boot/efi/EFI/dragonfly
+cp /boot/loader.efi /boot/efi/EFI/dragonfly/
 efibootmgr -a -c -L DragonFly \\
-    -l /mnt/EFI/DragonFly/loader.efi \\
+    -l /boot/efi/EFI/dragonfly/loader.efi \\
     -e currdev=guid=50d749bb-8e71-11f1-91b8-05d4c44b3992
 .Ed
+.Pp
+The GUID refers to the GPT partition where the HAMMER2 BOOT PFS resides on.
+The partition GUID can be obtained by command
+.Dq Cm gpt -r show -g Ar disk .
 .Sh SEE ALSO
 .\".Xr boot.config 5 ,
 .Xr efivar 3 ,
 .Xr disklabel64 5 ,
-.Xr fstab 5 ,
-.Xr loader.conf 5 ,
 .Xr msdos 5 ,
 .Xr boot 8 ,
 .Xr efibootmgr 8 ,
 .Xr efidp 8 ,
 .Xr efisetup 8 ,
 .Xr efivar 8 ,
-.Xr gpt 8 ,
-.Xr hammer2 8 ,
 .Xr loader 8 ,
-.Xr newfs_hammer2 8 ,
 .Xr uefisign 8
 .Sh HISTORY
 .Nm

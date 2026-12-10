@@ -64,6 +64,7 @@ hammer2_strategy(void *devdata, int rw, off_t blk, size_t size, char *buf,
 		return (ENXIO);
 	if (size == 0)
 		return (EIO);
+
 	if (rsize != NULL)
 		*rsize = size;
 
@@ -90,7 +91,7 @@ hammer2_strategy(void *devdata, int rw, off_t blk, size_t size, char *buf,
 		    off / blksz, iosize, rb_buf);
 		if (EFI_ERROR(status)) {
 			free(bounce);
-			return (EIO);
+			return (efi_status_to_errno(status));
 		}
 		off += iosize;
 		len = iosize - remainder;
